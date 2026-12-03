@@ -226,6 +226,15 @@ final class Listener: @unchecked Sendable {
     private var silentT = 0.0
     private var speechT = 0.0
     private var done: URL?
+    private(set) var lastDb: Float = -140
+    private(set) var peakDb: Float = -140
+    private(set) var bufCount = 0
+
+    func debugString() -> String {
+        lock.lock(); defer { lock.unlock() }
+        let thr = max(floorDb + 12, -42)
+        return "peak=" + String(Int(peakDb)) + " floor=" + String(Int(floorDb)) + " thr=" + String(Int(thr)) + " enabled=" + String(enabled) + " running=" + String(engine.isRunning) + " bufs=" + String(bufCount)
+    }
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -333,7 +342,7 @@ final class Listener: @unchecked Sendable {
 
     func enable() {
         lock.lock()
-        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date() }
+        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date(); peakDb = -140 }
         lock.unlock()
     }
 
@@ -387,6 +396,14 @@ final class Listener: @unchecked Sendable {
     private func process(_ buf: AVAudioPCMBuffer) {
         lock.lock(); defer { lock.unlock() }
         lastBufferTime = Date()
+        bufCount += 1
+        if let c0 = buf.floatChannelData, buf.frameLength > 0 {
+            var sq: Float = 0
+            let nn = Int(buf.frameLength)
+            for i in 0..<nn { let v = c0[0][i]; sq += v * v }
+            lastDb = 20 * log10(max((sq / Float(nn)).squareRoot(), 1e-7))
+            if enabled && lastDb > peakDb { peakDb = lastDb }
+        }
         guard enabled, Date().timeIntervalSince(enabledSince) > 0.6,
               let ch = buf.floatChannelData, buf.frameLength > 0 else { return }
         let n = Int(buf.frameLength)
@@ -694,13 +711,26 @@ final class Core: ObservableObject {
         }
         listener.enable()
         status = "מקשיב"
+        let began = Date()
+        var tick = 0
+        var logged = false
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
+            tick += 1
             if let u = listener.takeSegment() { return u }
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
                 listener.enable()
+            } else if Date().timeIntervalSince(listener.lastBufferTime) > 5 {
+                setupSession()
+                try listener.start()
+                listener.enable()
+            }
+            if tick % 4 == 0 { status = "מקשיב " + String(Int(listener.lastDb)) + "dB" }
+            if !logged && Date().timeIntervalSince(began) > 45 && listener.peakDb > -40 {
+                logged = true
+                _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "IPHONE-VOICE log: no segment after 45s " + listener.debugString()])
             }
         }
         listener.disable()

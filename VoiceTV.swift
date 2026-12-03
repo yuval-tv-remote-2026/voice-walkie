@@ -230,6 +230,9 @@ final class Listener: @unchecked Sendable {
     private(set) var peakDb: Float = -140
     private(set) var bufCount = 0
     private var segPeak: Float = -140
+    private var tapFormat: AVAudioFormat?
+    private(set) var lastChangeTime = Date()
+    private var prevDb: Float = -999
     private var peakEma: Float = -35
     private var gain: Float { min(4, max(1, powf(10, (-26 - peakEma) / 20))) }
 
@@ -332,13 +335,23 @@ final class Listener: @unchecked Sendable {
         engine.connect(input, to: muteMixer, format: f)
         input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
         tapInstalled = true
-        lock.lock(); lastBufferTime = Date(); lock.unlock()
+        tapFormat = f
+        lock.lock(); lastBufferTime = Date(); lastChangeTime = Date(); lock.unlock()
         engine.prepare()
         do { try engine.start() } catch {
             let ns = error as NSError
             engine.stop()
             engine.reset()
             throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא התחיל: " + String(ns.code)])
+        }
+    }
+
+    func checkFormat() {
+        guard wanted else { return }
+        let f = engine.inputNode.outputFormat(forBus: 0)
+        if !engine.isRunning || tapFormat == nil || f != tapFormat! {
+            diag?("rebuild: running=" + String(engine.isRunning) + " rate=" + String(Int(f.sampleRate)) + " ch=" + String(f.channelCount))
+            do { try start() } catch { diag?("rebuild failed: " + error.localizedDescription) }
         }
     }
 
@@ -411,6 +424,7 @@ final class Listener: @unchecked Sendable {
             let nn = Int(buf.frameLength)
             for i in 0..<nn { let v = c0[0][i]; sq += v * v }
             lastDb = 20 * log10(max((sq / Float(nn)).squareRoot(), 1e-7))
+            if abs(lastDb - prevDb) > 0.01 { lastChangeTime = Date(); prevDb = lastDb }
             if enabled && lastDb > peakDb { peakDb = lastDb }
         }
         guard enabled, Date().timeIntervalSince(enabledSince) > 0.6,
@@ -519,7 +533,7 @@ final class Core: ObservableObject {
     private var lastDiag = Date.distantPast
 
     func postDiag(_ m: String) {
-        guard diagCount < 40, Date().timeIntervalSince(lastDiag) > 5, !slack.channelId.isEmpty else { return }
+        guard diagCount < 40, Date().timeIntervalSince(lastDiag) > 2, !slack.channelId.isEmpty else { return }
         diagCount += 1
         lastDiag = Date()
         let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
@@ -536,7 +550,11 @@ final class Core: ObservableObject {
             let ins = ss.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
             let outs = ss.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
             let info = "route change reason=" + String(r) + " cat=" + ss.category.rawValue + " mode=" + ss.mode.rawValue + " in=" + ins + " out=" + outs
-            Task { @MainActor in self?.postDiag(info) }
+            Task { @MainActor in
+                self?.postDiag(info)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self?.listener.checkFormat()
+            }
         }
         synth.delegate = doneDelegate
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -760,7 +778,8 @@ final class Core: ObservableObject {
                 setupSession()
                 try listener.restart()
                 listener.enable()
-            } else if Date().timeIntervalSince(listener.lastBufferTime) > 5 {
+            } else if Date().timeIntervalSince(listener.lastBufferTime) > 5 || Date().timeIntervalSince(listener.lastChangeTime) > 6 {
+                postDiag("stale mic, restarting engine " + listener.debugString())
                 setupSession()
                 try listener.start()
                 listener.enable()

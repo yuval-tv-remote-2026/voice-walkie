@@ -229,10 +229,13 @@ final class Listener: @unchecked Sendable {
     private(set) var lastDb: Float = -140
     private(set) var peakDb: Float = -140
     private(set) var bufCount = 0
+    private var segPeak: Float = -140
+    private var peakEma: Float = -35
+    private var gain: Float { min(4, max(1, powf(10, (-26 - peakEma) / 20))) }
 
     func debugString() -> String {
         lock.lock(); defer { lock.unlock() }
-        let thr = max(floorDb + 12, -42)
+        let thr = max(floorDb + 9, -50)
         return "peak=" + String(Int(peakDb)) + " floor=" + String(Int(floorDb)) + " thr=" + String(Int(thr)) + " enabled=" + String(enabled) + " running=" + String(engine.isRunning) + " bufs=" + String(bufCount)
     }
 
@@ -393,7 +396,9 @@ final class Listener: @unchecked Sendable {
               let out = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: buf.frameLength),
               let dst = out.floatChannelData else { return }
         out.frameLength = buf.frameLength
-        memcpy(dst[0], src[0], Int(buf.frameLength) * MemoryLayout<Float>.size)
+        let g = gain
+        let n = Int(buf.frameLength)
+        for i in 0..<n { dst[0][i] = max(-0.98, min(0.98, src[0][i] * g)) }
         try? file.write(from: out)
     }
 
@@ -416,7 +421,7 @@ final class Listener: @unchecked Sendable {
         let rms = (sum / Float(n)).squareRoot()
         let db = 20 * log10(max(rms, 1e-7))
         let dt = Double(n) / buf.format.sampleRate
-        let threshold = max(floorDb + 12, -42)
+        let threshold = max(floorDb + 9, -50)
         if db > threshold {
             aboveT += dt
             silentT = 0
@@ -434,6 +439,7 @@ final class Listener: @unchecked Sendable {
                     outFile = f; outURL = url
                     speaking = true
                     speechT = 0
+                    segPeak = -140
                     for p in preroll { write(p) }
                     preroll.removeAll()
                 }
@@ -444,6 +450,7 @@ final class Listener: @unchecked Sendable {
         }
         if speaking {
             speechT += dt
+            if db > segPeak { segPeak = db }
             write(buf)
             if silentT >= 1.4 || speechT > 60 {
                 let url = outURL
@@ -455,6 +462,9 @@ final class Listener: @unchecked Sendable {
                     outURL = nil
                     done = u
                     enabled = false
+                    peakEma = peakEma * 0.5 + segPeak * 0.5
+                    let g = gain
+                    diag?("segment peak=" + String(Int(segPeak)) + " floor=" + String(Int(floorDb)) + " gain=" + String(format: "%.1f", g) + " dur=" + String(format: "%.1f", speechT))
                 } else {
                     if let u = url { try? FileManager.default.removeItem(at: u) }
                     outURL = nil
@@ -522,7 +532,11 @@ final class Core: ObservableObject {
         listener.diag = { [weak self] m in Task { @MainActor in self?.postDiag(m) } }
         NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             let r = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 99
-            Task { @MainActor in self?.postDiag("route change reason=" + String(r)) }
+            let ss = AVAudioSession.sharedInstance()
+            let ins = ss.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
+            let outs = ss.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+            let info = "route change reason=" + String(r) + " cat=" + ss.category.rawValue + " mode=" + ss.mode.rawValue + " in=" + ins + " out=" + outs
+            Task { @MainActor in self?.postDiag(info) }
         }
         synth.delegate = doneDelegate
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
@@ -752,9 +766,9 @@ final class Core: ObservableObject {
                 listener.enable()
             }
             if tick % 4 == 0 { status = "מקשיב " + String(Int(listener.lastDb)) + "dB" }
-            if !logged && Date().timeIntervalSince(began) > 45 && listener.peakDb > -40 {
+            if !logged && Date().timeIntervalSince(began) > 20 && listener.peakDb > -58 {
                 logged = true
-                _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "IPHONE-VOICE log: no segment after 45s " + listener.debugString()])
+                _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "IPHONE-VOICE log: no segment after 20s " + listener.debugString()])
             }
         }
         listener.disable()

@@ -429,7 +429,10 @@ final class Core: ObservableObject {
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
             if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
                 try? AVAudioSession.sharedInstance().setActive(true)
-                Task { @MainActor in self.ensureKeepAlive() }
+                Task { @MainActor in
+                    self.ensureKeepAlive()
+                    if self.running { try? self.listener.start() }
+                }
             }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -559,7 +562,8 @@ final class Core: ObservableObject {
                 failures += 1
                 let ns = error as NSError
                 status = "שגיאה: " + error.localizedDescription
-                if Date().timeIntervalSince(lastLog) > 20 {
+                if ns.domain == "mic" { status = "המיקרופון תפוס (אפליקציה אחרת?), מנסה שוב" }
+                if (failures == 1 || failures % 20 == 0) && Date().timeIntervalSince(lastLog) > 20 {
                     lastLog = Date()
                     let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
                     let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription

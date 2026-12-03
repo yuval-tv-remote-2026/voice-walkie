@@ -106,7 +106,7 @@ final class Slack {
     // Uploads the voice clip into the channel. Returns the Slack file id.
     func upload(_ fileURL: URL, turn: String) async throws -> String {
         let data = try Data(contentsOf: fileURL)
-        let r1 = try await call("files.getUploadURLExternal", ["filename": "iphone-voice-" + turn + ".m4a", "length": String(data.count)])
+        let r1 = try await call("files.getUploadURLExternal", ["filename": "iphone-voice-" + turn + ".wav", "length": String(data.count)])
         guard (r1["ok"] as? Bool) == true,
               let uploadURL = r1["upload_url"] as? String,
               let fileId = r1["file_id"] as? String else {
@@ -236,11 +236,17 @@ final class Listener: @unchecked Sendable {
         return "peak=" + String(Int(peakDb)) + " floor=" + String(Int(floorDb)) + " thr=" + String(Int(thr)) + " enabled=" + String(enabled) + " running=" + String(engine.isRunning) + " bufs=" + String(bufCount)
     }
 
+    var diag: ((String) -> Void)?
+
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self = self, self.wanted else { return }
+            self.diag?("engine config change, running=" + String(self.engine.isRunning))
             try? AVAudioSession.sharedInstance().setActive(true)
-            try? self.start()
+            if self.engine.isRunning { return }
+            do { try self.engine.start(); self.diag?("light restart ok") } catch {
+                do { try self.start(); self.diag?("full restart ok") } catch { self.diag?("restart failed: " + error.localizedDescription) }
+            }
         }
     }
 
@@ -333,6 +339,11 @@ final class Listener: @unchecked Sendable {
         }
     }
 
+    func restart() throws {
+        if engine.isRunning { return }
+        do { try engine.start() } catch { try start() }
+    }
+
     func shutdown() {
         wanted = false
         lock.lock(); resetLocked(deleteFile: true); enabled = false; lock.unlock()
@@ -378,19 +389,12 @@ final class Listener: @unchecked Sendable {
     }
 
     private func write(_ buf: AVAudioPCMBuffer) {
-        guard let file = outFile, let conv = converter else { return }
-        let ratio = file.processingFormat.sampleRate / buf.format.sampleRate
-        let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: cap) else { return }
-        var err: NSError?
-        var consumed = false
-        conv.convert(to: out, error: &err) { _, status in
-            if consumed { status.pointee = .noDataNow; return nil }
-            consumed = true
-            status.pointee = .haveData
-            return buf
-        }
-        if err == nil && out.frameLength > 0 { try? file.write(from: out) }
+        guard let file = outFile, let src = buf.floatChannelData, buf.frameLength > 0,
+              let out = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: buf.frameLength),
+              let dst = out.floatChannelData else { return }
+        out.frameLength = buf.frameLength
+        memcpy(dst[0], src[0], Int(buf.frameLength) * MemoryLayout<Float>.size)
+        try? file.write(from: out)
     }
 
     private func process(_ buf: AVAudioPCMBuffer) {
@@ -417,16 +421,17 @@ final class Listener: @unchecked Sendable {
             aboveT += dt
             silentT = 0
             if aboveT >= 0.3 && !speaking {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".wav")
                 let settings: [String: Any] = [
-                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                    AVSampleRateKey: 16000,
+                    AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                    AVSampleRateKey: buf.format.sampleRate,
                     AVNumberOfChannelsKey: 1,
-                    AVEncoderBitRateKey: 32000
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsBigEndianKey: false
                 ]
-                if let f = try? AVAudioFile(forWriting: url, settings: settings),
-                   let c = AVAudioConverter(from: buf.format, to: f.processingFormat) {
-                    outFile = f; outURL = url; converter = c
+                if let f = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false) {
+                    outFile = f; outURL = url
                     speaking = true
                     speechT = 0
                     for p in preroll { write(p) }
@@ -500,11 +505,30 @@ final class Core: ObservableObject {
     }
     private var seenReplies = Set<String>()
 
+    private var diagCount = 0
+    private var lastDiag = Date.distantPast
+
+    func postDiag(_ m: String) {
+        guard diagCount < 40, Date().timeIntervalSince(lastDiag) > 5, !slack.channelId.isEmpty else { return }
+        diagCount += 1
+        lastDiag = Date()
+        let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
+        let msg = "IPHONE-VOICE log: " + bg + " " + m
+        let sl = slack
+        Task { _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": msg]) }
+    }
+
     init() {
+        listener.diag = { [weak self] m in Task { @MainActor in self?.postDiag(m) } }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let r = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 99
+            Task { @MainActor in self?.postDiag("route change reason=" + String(r)) }
+        }
         synth.delegate = doneDelegate
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self = self else { return }
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+            Task { @MainActor in self.postDiag("interruption type=" + String(raw)) }
             if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 Task { @MainActor in
@@ -679,7 +703,7 @@ final class Core: ObservableObject {
                     let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription
                     _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": msg])
                 }
-                if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
+                if failures == 1 || failures % 5 == 0 { await say(stage == "record" ? "לא הבנתי" : "שגיאה") }
                 if !(await slack.valid()) {
                     let le = slack.lastError
                     let authBad = le.hasPrefix("auth:") && !le.contains("ratelimited")
@@ -720,7 +744,7 @@ final class Core: ObservableObject {
             if let u = listener.takeSegment() { return u }
             if !listener.engine.isRunning {
                 setupSession()
-                try listener.start()
+                try listener.restart()
                 listener.enable()
             } else if Date().timeIntervalSince(listener.lastBufferTime) > 5 {
                 setupSession()

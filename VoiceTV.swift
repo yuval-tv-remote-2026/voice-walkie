@@ -1,0 +1,512 @@
+import SwiftUI
+import AVFoundation
+import WebKit
+
+// No workspace identifiers live in the source. After the in-app login the
+// workspace domain, own user id and target channel are discovered and stored
+// on the device only.
+let CHANNEL_NAME = "iphone-voice"
+
+@main
+struct VoiceTVApp: App {
+    @StateObject private var core = Core()
+    var body: some Scene {
+        WindowGroup {
+            ContentView(core: core)
+        }
+    }
+}
+
+// MARK: - Slack web session client
+
+final class Slack {
+    var token: String {
+        get { UserDefaults.standard.string(forKey: "slack_tok") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "slack_tok") }
+    }
+    var domain: String {
+        get { UserDefaults.standard.string(forKey: "slack_domain") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "slack_domain") }
+    }
+    var channelId: String {
+        get { UserDefaults.standard.string(forKey: "slack_chan") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "slack_chan") }
+    }
+    var selfId: String {
+        get { UserDefaults.standard.string(forKey: "slack_self") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "slack_self") }
+    }
+    var dcookie: String {
+        get { UserDefaults.standard.string(forKey: "slack_d") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "slack_d") }
+    }
+
+    lazy var session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpShouldSetCookies = false
+        c.httpCookieStorage = nil
+        c.timeoutIntervalForRequest = 30
+        return URLSession(configuration: c)
+    }()
+
+    private func esc(_ s: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+
+    func call(_ method: String, _ params: [String: String]) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "https://" + domain + ".slack.com/api/" + method)!)
+        req.httpMethod = "POST"
+        var p = params
+        p["token"] = token
+        let body = p.map { esc($0.key) + "=" + esc($0.value) }.joined(separator: "&")
+        req.httpBody = body.data(using: .utf8)
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("d=" + dcookie, forHTTPHeaderField: "Cookie")
+        let (data, _) = try await session.data(for: req)
+        let obj = try JSONSerialization.jsonObject(with: data)
+        guard let dict = obj as? [String: Any] else { throw NSError(domain: "slack", code: 1) }
+        return dict
+    }
+
+    func valid() async -> Bool {
+        if token.isEmpty || dcookie.isEmpty || domain.isEmpty { return false }
+        do {
+            let r = try await call("auth.test", [:])
+            guard (r["ok"] as? Bool) == true else { return false }
+            if let u = r["user_id"] as? String { selfId = u }
+            if channelId.isEmpty {
+                var cursor = ""
+                for _ in 0..<10 {
+                    var p: [String: String] = ["types": "public_channel,private_channel", "limit": "200", "exclude_archived": "true"]
+                    if !cursor.isEmpty { p["cursor"] = cursor }
+                    let c = try await call("conversations.list", p)
+                    if let chans = c["channels"] as? [[String: Any]] {
+                        for ch in chans where (ch["name"] as? String) == CHANNEL_NAME {
+                            channelId = (ch["id"] as? String) ?? ""
+                        }
+                    }
+                    if !channelId.isEmpty { break }
+                    cursor = ((c["response_metadata"] as? [String: Any])?["next_cursor"] as? String) ?? ""
+                    if cursor.isEmpty { break }
+                }
+            }
+            return !channelId.isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    // Uploads the voice clip into the channel. Returns the Slack file id.
+    func upload(_ fileURL: URL, turn: String) async throws -> String {
+        let data = try Data(contentsOf: fileURL)
+        let r1 = try await call("files.getUploadURLExternal", ["filename": "iphone-voice-" + turn + ".m4a", "length": String(data.count)])
+        guard (r1["ok"] as? Bool) == true,
+              let uploadURL = r1["upload_url"] as? String,
+              let fileId = r1["file_id"] as? String else {
+            throw NSError(domain: "slack", code: 2, userInfo: [NSLocalizedDescriptionKey: "getUploadURL " + String(describing: r1["error"])])
+        }
+        var up = URLRequest(url: URL(string: uploadURL)!)
+        up.httpMethod = "POST"
+        up.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (_, resp) = try await session.upload(for: up, from: data)
+        if let h = resp as? HTTPURLResponse, h.statusCode >= 300 {
+            throw NSError(domain: "slack", code: 3, userInfo: [NSLocalizedDescriptionKey: "upload http " + String(h.statusCode)])
+        }
+        let filesArr: [[String: String]] = [["id": fileId, "title": "IPHONE-VOICE voice turn=" + turn]]
+        let filesJSON = String(data: try JSONSerialization.data(withJSONObject: filesArr), encoding: .utf8) ?? "[]"
+        let r3 = try await call("files.completeUploadExternal", [
+            "files": filesJSON,
+            "channel_id": channelId,
+            "initial_comment": "IPHONE-VOICE voice turn=" + turn
+        ])
+        if (r3["ok"] as? Bool) != true {
+            throw NSError(domain: "slack", code: 4, userInfo: [NSLocalizedDescriptionKey: "complete " + String(describing: r3["error"])])
+        }
+        return fileId
+    }
+
+    struct Reply {
+        let ts: String
+        let text: String
+        let fileURL: String?
+    }
+
+    // Looks for a reply from Instinct posted after `since` (unix seconds).
+    func findReply(since: Double, ignoring seen: Set<String>) async throws -> Reply? {
+        let r = try await call("conversations.history", [
+            "channel": channelId,
+            "oldest": String(format: "%.6f", since),
+            "limit": "15"
+        ])
+        guard (r["ok"] as? Bool) == true, let msgs = r["messages"] as? [[String: Any]] else { return nil }
+        for m in msgs.reversed() {
+            let user = (m["user"] as? String) ?? ""
+            let isBot = m["bot_id"] != nil
+            if user == selfId && !isBot { continue }
+            if user.isEmpty && !isBot { continue }
+            guard let ts = m["ts"] as? String, !seen.contains(ts) else { continue }
+            let text = (m["text"] as? String) ?? ""
+            var fileURL: String? = nil
+            if let files = m["files"] as? [[String: Any]], let f = files.first {
+                fileURL = f["url_private"] as? String
+            }
+            if fileURL == nil && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            return Reply(ts: ts, text: text, fileURL: fileURL)
+        }
+        return nil
+    }
+
+    func download(_ urlString: String) async throws -> URL {
+        var req = URLRequest(url: URL(string: urlString)!)
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue("d=" + dcookie, forHTTPHeaderField: "Cookie")
+        let (data, _) = try await session.data(for: req)
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("reply-" + UUID().uuidString + ".audio")
+        try data.write(to: out)
+        return out
+    }
+}
+
+// MARK: - Playback and speech helpers
+
+final class DoneDelegate: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
+    var cont: CheckedContinuation<Void, Never>?
+    func finish() {
+        let c = cont
+        cont = nil
+        c?.resume()
+    }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) { finish() }
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) { finish() }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { finish() }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { finish() }
+}
+
+// MARK: - Core loop
+
+@MainActor
+final class Core: ObservableObject {
+    @Published var status: String = "מוכן"
+    @Published var needLogin: Bool = false
+    @Published var running: Bool = false
+    @Published var showLogin: Bool = false
+
+    let slack = Slack()
+    private var loopTask: Task<Void, Never>?
+    private let doneDelegate = DoneDelegate()
+    private let synth = AVSpeechSynthesizer()
+    private var player: AVAudioPlayer?
+    private var recorder: AVAudioRecorder?
+    private var seenReplies = Set<String>()
+
+    init() {
+        synth.delegate = doneDelegate
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+            if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
+                try? AVAudioSession.sharedInstance().setActive(true)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if !self.running && !self.needLogin && self.slack.token.count > 0 { self.start() }
+            }
+        }
+    }
+
+    func start() {
+        if running { return }
+        running = true
+        loopTask = Task { await self.mainLoop() }
+    }
+
+    func stop() {
+        running = false
+        loopTask?.cancel()
+        loopTask = nil
+        recorder?.stop()
+        player?.stop()
+        synth.stopSpeaking(at: .immediate)
+        status = "נעצר"
+    }
+
+    func credentialsFound(token: String, d: String, domain: String) {
+        slack.token = token
+        slack.dcookie = d
+        slack.domain = domain
+        slack.channelId = ""
+        needLogin = false
+        showLogin = false
+        start()
+    }
+
+    private func setupSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        try? s.setActive(true)
+    }
+
+    private func say(_ text: String) async {
+        let u = AVSpeechUtterance(string: text)
+        u.voice = AVSpeechSynthesisVoice(language: "he-IL")
+        u.rate = 0.5
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            doneDelegate.cont = c
+            synth.speak(u)
+        }
+    }
+
+    private func playFile(_ url: URL) async {
+        do {
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.delegate = doneDelegate
+            player = p
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                doneDelegate.cont = c
+                if !p.play() { doneDelegate.finish() }
+            }
+        } catch {
+            status = "שגיאת השמעה"
+        }
+    }
+
+    private func requestMic() async -> Bool {
+        await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            AVAudioSession.sharedInstance().requestRecordPermission { ok in c.resume(returning: ok) }
+        }
+    }
+
+    private func mainLoop() async {
+        if !(await slack.valid()) {
+            needLogin = true
+            running = false
+            status = "צריך להתחבר לסלאק"
+            await say("צריך להתחבר לסלאק")
+            return
+        }
+        if !(await requestMic()) {
+            running = false
+            status = "אין הרשאת מיקרופון"
+            return
+        }
+        setupSession()
+        status = "מקשיב"
+        await say("מקשיב")
+        var failures = 0
+        while running && !Task.isCancelled {
+            do {
+                guard let clip = try await recordTurn() else { continue }
+                status = "שולח"
+                let turn = String(Int(Date().timeIntervalSince1970), radix: 36)
+                let since = Date().timeIntervalSince1970 - 2
+                let fileId = try await slack.upload(clip, turn: turn)
+                try? FileManager.default.removeItem(at: clip)
+                status = "מחכה לתשובה"
+                await waitForReply(since: since)
+                _ = try? await slack.call("files.delete", ["file": fileId])
+                failures = 0
+                setupSession()
+                status = "מקשיב"
+            } catch {
+                failures += 1
+                status = "שגיאה, מנסה שוב"
+                if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
+                if !(await slack.valid()) {
+                    needLogin = true
+                    running = false
+                    status = "צריך להתחבר מחדש"
+                    await say("צריך להתחבר מחדש לסלאק")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                setupSession()
+            }
+        }
+    }
+
+    // Records until the speaker finishes a sentence. Returns the clip file.
+    private func recordTurn() async throws -> URL? {
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32000
+        ]
+        var floorDb: Float = -55
+        var speaking = false
+        var aboveCount = 0
+        var silentTicks = 0
+        var speechTicks = 0
+        while running && !Task.isCancelled {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
+            let rec = try AVAudioRecorder(url: url, settings: settings)
+            rec.isMeteringEnabled = true
+            recorder = rec
+            if !rec.record() { throw NSError(domain: "rec", code: 1) }
+            var ticks = 0
+            speaking = false
+            aboveCount = 0
+            silentTicks = 0
+            speechTicks = 0
+            while running && !Task.isCancelled {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                ticks += 1
+                if !rec.isRecording { throw NSError(domain: "rec", code: 2) }
+                rec.updateMeters()
+                let p = rec.averagePower(forChannel: 0)
+                let threshold = max(floorDb + 12, -42)
+                if p > threshold {
+                    aboveCount += 1
+                    silentTicks = 0
+                    if aboveCount >= 3 { speaking = true }
+                } else {
+                    aboveCount = 0
+                    if speaking { silentTicks += 1 } else { floorDb = floorDb * 0.97 + p * 0.03 }
+                }
+                if speaking { speechTicks += 1 }
+                if speaking && silentTicks >= 14 {
+                    rec.stop()
+                    if speechTicks >= 8 { return url }
+                    try? FileManager.default.removeItem(at: url)
+                    break
+                }
+                if speaking && ticks > 600 {
+                    rec.stop()
+                    return url
+                }
+                if !speaking && aboveCount == 0 && ticks > 60 {
+                    rec.stop()
+                    try? FileManager.default.removeItem(at: url)
+                    break
+                }
+            }
+            rec.stop()
+        }
+        return nil
+    }
+
+    private func waitForReply(since: Double) async {
+        let start = Date()
+        while running && !Task.isCancelled && Date().timeIntervalSince(start) < 75 {
+            do {
+                if let r = try await slack.findReply(since: since, ignoring: seenReplies) {
+                    seenReplies.insert(r.ts)
+                    if let f = r.fileURL {
+                        status = "משמיע תשובה"
+                        let local = try await slack.download(f)
+                        setupSession()
+                        await playFile(local)
+                        try? FileManager.default.removeItem(at: local)
+                    } else {
+                        var text = r.text
+                        if let range = text.range(of: ":"), text.hasPrefix("REPLY") {
+                            text = String(text[range.upperBound...])
+                        }
+                        status = "משמיע תשובה"
+                        await say(text)
+                    }
+                    return
+                }
+            } catch {
+                // keep polling
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+        if running { await say("אין תשובה") }
+    }
+}
+
+// MARK: - Slack login web view
+
+struct SlackLoginView: UIViewRepresentable {
+    let onCreds: (String, String, String) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onCreds: onCreds) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = WKWebsiteDataStore.default()
+        cfg.defaultWebpagePreferences.preferredContentMode = .desktop
+        let w = WKWebView(frame: .zero, configuration: cfg)
+        w.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        context.coordinator.web = w
+        w.load(URLRequest(url: URL(string: "https://slack.com/signin")!))
+        context.coordinator.startPolling()
+        return w
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject {
+        var web: WKWebView?
+        var timer: Timer?
+        let onCreds: (String, String, String) -> Void
+        var done = false
+
+        init(onCreds: @escaping (String, String, String) -> Void) { self.onCreds = onCreds }
+
+        func startPolling() {
+            timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.check() }
+        }
+
+        func check() {
+            guard let w = web, !done else { return }
+            let js = "(function(){try{var c=JSON.parse(localStorage.getItem('localConfig_v2'));var k=Object.keys(c.teams)[0];var t=c.teams[k];return t?JSON.stringify({t:t.token,d:t.domain}):'';}catch(e){return '';}})()"
+            w.evaluateJavaScript(js) { [weak self] result, _ in
+                guard let self = self, !self.done, let raw = result as? String, let jd = raw.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: jd) as? [String: String],
+                      let tok = obj["t"], tok.hasPrefix("xoxc-"), let dom = obj["d"], !dom.isEmpty else { return }
+                w.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                    for c in cookies where c.name == "d" && c.domain.contains("slack.com") {
+                        if self.done { return }
+                        self.done = true
+                        self.timer?.invalidate()
+                        DispatchQueue.main.async { self.onCreds(tok, c.value, dom) }
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - UI
+
+struct ContentView: View {
+    @ObservedObject var core: Core
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Text(core.status)
+                .font(.system(size: 34, weight: .bold))
+                .multilineTextAlignment(.center)
+                .padding()
+            if core.needLogin {
+                Button("התחברות לסלאק") { core.showLogin = true }
+                    .font(.title2)
+                    .buttonStyle(.borderedProminent)
+            } else if core.running {
+                Button("עצור") { core.stop() }
+                    .font(.title2)
+                    .buttonStyle(.bordered)
+            } else {
+                Button("התחל") { core.start() }
+                    .font(.title2)
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("התחברות מחדש") { core.showLogin = true }
+                .font(.footnote)
+        }
+        .padding()
+        .sheet(isPresented: $core.showLogin) {
+            SlackLoginView { tok, d, dom in core.credentialsFound(token: tok, d: d, domain: dom) }
+        }
+        .onAppear {
+            if !core.running {
+                if core.slack.token.isEmpty { core.needLogin = true; core.status = "צריך להתחבר לסלאק" } else { core.start() }
+            }
+        }
+    }
+}

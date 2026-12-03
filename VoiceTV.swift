@@ -221,14 +221,36 @@ final class Core: ObservableObject {
     private let synth = AVSpeechSynthesizer()
     private var player: AVAudioPlayer?
     private var recorder: AVAudioRecorder?
+    private var keepAlive: AVAudioPlayer?
+
+    // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
+    private func ensureKeepAlive() {
+        if let k = keepAlive, k.isPlaying { return }
+        let n = 8000 * 2
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append("RIFF".data(using: .ascii)!); u32(UInt32(36 + n)); d.append("WAVEfmt ".data(using: .ascii)!)
+        u32(16); u16(1); u16(1); u32(8000); u32(16000); u16(2); u16(16)
+        d.append("data".data(using: .ascii)!); u32(UInt32(n)); d.append(Data(count: n))
+        if let p = try? AVAudioPlayer(data: d, fileTypeHint: "wav") {
+            p.numberOfLoops = -1
+            p.volume = 0.01
+            p.prepareToPlay()
+            p.play()
+            keepAlive = p
+        }
+    }
     private var seenReplies = Set<String>()
 
     init() {
         synth.delegate = doneDelegate
-        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { note in
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self = self else { return }
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
             if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
                 try? AVAudioSession.sharedInstance().setActive(true)
+                Task { @MainActor in self.ensureKeepAlive() }
             }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -251,6 +273,8 @@ final class Core: ObservableObject {
         loopTask = nil
         recorder?.stop()
         player?.stop()
+        keepAlive?.stop()
+        keepAlive = nil
         synth.stopSpeaking(at: .immediate)
         status = "נעצר"
     }
@@ -270,6 +294,7 @@ final class Core: ObservableObject {
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
         try? s.setActive(true)
+        ensureKeepAlive()
     }
 
     private func say(_ text: String) async {
@@ -304,7 +329,15 @@ final class Core: ObservableObject {
     }
 
     private func mainLoop() async {
-        if !(await slack.valid()) {
+        var okLogin = await slack.valid()
+        var tries = 0
+        while !okLogin && !slack.lastError.hasPrefix("auth:") && !slack.lastError.hasPrefix("חסרים") && tries < 4 {
+            tries += 1
+            status = "שגיאה זמנית: " + slack.lastError
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            okLogin = await slack.valid()
+        }
+        if !okLogin {
             needLogin = true
             running = false
             status = "שגיאה: " + slack.lastError
@@ -339,11 +372,16 @@ final class Core: ObservableObject {
                 status = "שגיאה: " + error.localizedDescription
                 if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
                 if !(await slack.valid()) {
-                    needLogin = true
-                    running = false
-                    status = "צריך להתחבר מחדש"
-                    await say("צריך להתחבר מחדש לסלאק")
-                    return
+                    let le = slack.lastError
+                    let authBad = le.hasPrefix("auth:") && !le.contains("ratelimited")
+                    if authBad {
+                        needLogin = true
+                        running = false
+                        status = "צריך להתחבר מחדש (" + le + ")"
+                        await say("צריך להתחבר מחדש לסלאק")
+                        return
+                    }
+                    status = "שגיאה זמנית: " + le
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 setupSession()

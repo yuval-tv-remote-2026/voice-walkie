@@ -236,6 +236,60 @@ final class Listener: @unchecked Sendable {
     }
 
     var wanted = false
+    let player = AVAudioPlayerNode()
+    let muteMixer = AVAudioMixerNode()
+    let playFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+    private var graphBuilt = false
+
+    final class Once: @unchecked Sendable {
+        private let l = NSLock()
+        private var c: CheckedContinuation<Void, Never>?
+        init(_ c: CheckedContinuation<Void, Never>) { self.c = c }
+        func fire() { l.lock(); let x = c; c = nil; l.unlock(); x?.resume() }
+    }
+
+    func toPlayFormat(_ b: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        if b.format == playFormat { return b }
+        guard let conv = AVAudioConverter(from: b.format, to: playFormat) else { return nil }
+        let cap = AVAudioFrameCount(Double(b.frameLength) * playFormat.sampleRate / b.format.sampleRate) + 256
+        guard let out = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: cap) else { return nil }
+        var err: NSError?
+        var consumed = false
+        conv.convert(to: out, error: &err) { _, st in
+            if consumed { st.pointee = .noDataNow; return nil }
+            consumed = true
+            st.pointee = .haveData
+            return b
+        }
+        return (err == nil && out.frameLength > 0) ? out : nil
+    }
+
+    func decodeFile(_ url: URL) -> AVAudioPCMBuffer? {
+        guard let f = try? AVAudioFile(forReading: url), f.length > 0,
+              let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)) else { return nil }
+        do { try f.read(into: b) } catch { return nil }
+        return toPlayFormat(b)
+    }
+
+    // Plays through the same engine so the audio session and mic never change.
+    func play(_ buffers: [AVAudioPCMBuffer]) async -> Bool {
+        guard engine.isRunning, !buffers.isEmpty else { return false }
+        if !player.isPlaying { player.play() }
+        let total = buffers.reduce(0.0) { $0 + Double($1.frameLength) / $1.format.sampleRate }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let once = Once(c)
+            for (i, b) in buffers.enumerated() {
+                if i == buffers.count - 1 {
+                    player.scheduleBuffer(b, completionCallbackType: .dataPlayedBack) { _ in once.fire() }
+                } else {
+                    player.scheduleBuffer(b, completionHandler: nil)
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + total + 3) { once.fire() }
+        }
+        player.stop()
+        return true
+    }
 
     func start() throws {
         wanted = true
@@ -246,11 +300,18 @@ final class Listener: @unchecked Sendable {
         guard f.sampleRate > 0, f.channelCount > 0 else {
             throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא זמין"])
         }
-        // A complete graph (input -> muted mixer -> output) avoids engine start failures.
+        // Graph: input -> muted mixer -> main mixer -> output; reply player node -> main mixer.
         let mixer = engine.mainMixerNode
-        mixer.outputVolume = 0
-        engine.disconnectNodeOutput(input)
-        engine.connect(input, to: mixer, format: f)
+        mixer.outputVolume = 1
+        if !graphBuilt {
+            engine.attach(muteMixer)
+            engine.attach(player)
+            muteMixer.outputVolume = 0
+            engine.connect(muteMixer, to: mixer, format: playFormat)
+            engine.connect(player, to: mixer, format: playFormat)
+            graphBuilt = true
+        }
+        engine.connect(input, to: muteMixer, format: f)
         input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
         tapInstalled = true
         lock.lock(); lastBufferTime = Date(); lock.unlock()
@@ -482,7 +543,37 @@ final class Core: ObservableObject {
         ensureKeepAlive()
     }
 
+    final class Collector: @unchecked Sendable {
+        private let l = NSLock()
+        private var bufs: [AVAudioPCMBuffer] = []
+        private var c: CheckedContinuation<[AVAudioPCMBuffer]?, Never>?
+        private let listener: Listener
+        init(_ c: CheckedContinuation<[AVAudioPCMBuffer]?, Never>, _ listener: Listener) { self.c = c; self.listener = listener }
+        func add(_ b: AVAudioBuffer) {
+            guard let p = b as? AVAudioPCMBuffer else { return }
+            if p.frameLength == 0 { finish(); return }
+            if let cv = listener.toPlayFormat(p) { l.lock(); bufs.append(cv); l.unlock() }
+        }
+        func finish() {
+            l.lock(); let x = c; c = nil; let r = bufs; l.unlock()
+            x?.resume(returning: r.isEmpty ? nil : r)
+        }
+    }
+
+    private func synthBuffers(_ text: String) async -> [AVAudioPCMBuffer]? {
+        let u = AVSpeechUtterance(string: text)
+        u.voice = AVSpeechSynthesisVoice(language: "he-IL")
+        u.rate = 0.5
+        let lst = listener
+        return await withCheckedContinuation { (c: CheckedContinuation<[AVAudioPCMBuffer]?, Never>) in
+            let col = Collector(c, lst)
+            synth.write(u) { b in col.add(b) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 8) { col.finish() }
+        }
+    }
+
     private func say(_ text: String) async {
+        if listener.engine.isRunning, let bufs = await synthBuffers(text), await listener.play(bufs) { return }
         let u = AVSpeechUtterance(string: text)
         u.voice = AVSpeechSynthesisVoice(language: "he-IL")
         u.rate = 0.5
@@ -493,6 +584,7 @@ final class Core: ObservableObject {
     }
 
     private func playFile(_ url: URL) async {
+        if listener.engine.isRunning, let buf = listener.decodeFile(url), await listener.play([buf]) { return }
         do {
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = doneDelegate
@@ -535,6 +627,7 @@ final class Core: ObservableObject {
             return
         }
         setupSession()
+        try? listener.start()
         status = "מקשיב"
         await say("מקשיב")
         var failures = 0

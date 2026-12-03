@@ -136,6 +136,7 @@ final class Slack {
         let ts: String
         let text: String
         let fileURL: String?
+        var ext: String = "m4a"
     }
 
     // Looks for a reply from Instinct posted after `since` (unix seconds).
@@ -159,21 +160,32 @@ final class Slack {
             guard let ts = m["ts"] as? String, !seen.contains(ts) else { continue }
             let text = (m["text"] as? String) ?? ""
             var fileURL: String? = nil
+            var ext = "m4a"
             if let files = m["files"] as? [[String: Any]], let f = files.first {
-                fileURL = f["url_private"] as? String
+                fileURL = (f["url_private_download"] as? String) ?? (f["url_private"] as? String)
+                if let ft = f["filetype"] as? String, !ft.isEmpty { ext = ft }
+                else if let nm = f["name"] as? String, let e = nm.split(separator: ".").last { ext = String(e) }
             }
             if fileURL == nil && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            return Reply(ts: ts, text: text, fileURL: fileURL)
+            var rep = Reply(ts: ts, text: text, fileURL: fileURL)
+            rep.ext = ext
+            return rep
         }
         return nil
     }
 
-    func download(_ urlString: String) async throws -> URL {
+    func download(_ urlString: String, ext: String = "m4a") async throws -> URL {
         var req = URLRequest(url: URL(string: urlString)!)
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         req.setValue("d=" + dcookie, forHTTPHeaderField: "Cookie")
-        let (data, _) = try await session.data(for: req)
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("reply-" + UUID().uuidString + ".audio")
+        let (data, resp) = try await session.data(for: req)
+        if let h = resp as? HTTPURLResponse, h.statusCode >= 300 {
+            throw NSError(domain: "slack", code: 4, userInfo: [NSLocalizedDescriptionKey: "download http " + String(h.statusCode)])
+        }
+        if data.count < 200 || data.prefix(15).elementsEqual(Array("<!DOCTYPE html>".utf8)) || data.prefix(5).elementsEqual(Array("<html".utf8)) {
+            throw NSError(domain: "slack", code: 5, userInfo: [NSLocalizedDescriptionKey: "download not audio"])
+        }
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("reply-" + UUID().uuidString + "." + ext)
         try data.write(to: out)
         return out
     }
@@ -280,7 +292,8 @@ final class Core: ObservableObject {
                 if !p.play() { doneDelegate.finish() }
             }
         } catch {
-            status = "שגיאת השמעה"
+            status = "שגיאת השמעה: " + error.localizedDescription
+            await say("לא הצלחתי להשמיע את התשובה")
         }
     }
 
@@ -323,7 +336,7 @@ final class Core: ObservableObject {
                 status = "מקשיב"
             } catch {
                 failures += 1
-                status = "שגיאה, מנסה שוב"
+                status = "שגיאה: " + error.localizedDescription
                 if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
                 if !(await slack.valid()) {
                     needLogin = true
@@ -407,10 +420,15 @@ final class Core: ObservableObject {
                     seenReplies.insert(r.ts)
                     if let f = r.fileURL {
                         status = "משמיע תשובה"
-                        let local = try await slack.download(f)
-                        setupSession()
-                        await playFile(local)
-                        try? FileManager.default.removeItem(at: local)
+                        do {
+                            let local = try await slack.download(f, ext: r.ext)
+                            setupSession()
+                            await playFile(local)
+                            try? FileManager.default.removeItem(at: local)
+                        } catch {
+                            status = "שגיאת הורדה: " + error.localizedDescription
+                            await say("לא הצלחתי להשמיע את התשובה")
+                        }
                     } else {
                         var text = r.text
                         if let range = text.range(of: ":"), text.hasPrefix("REPLY") {

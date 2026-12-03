@@ -353,23 +353,36 @@ final class Core: ObservableObject {
         status = "מקשיב"
         await say("מקשיב")
         var failures = 0
+        var stage = "record"
+        var lastLog = Date.distantPast
         while running && !Task.isCancelled {
             do {
+                stage = "record"
                 guard let clip = try await recordTurn() else { continue }
+                stage = "upload"
                 status = "שולח"
                 let turn = String(Int(Date().timeIntervalSince1970), radix: 36)
                 let since = Date().timeIntervalSince1970 - 2
                 let fileId = try await slack.upload(clip, turn: turn)
                 try? FileManager.default.removeItem(at: clip)
                 status = "מחכה לתשובה"
+                stage = "reply"
                 await waitForReply(since: since)
+                stage = "cleanup"
                 _ = try? await slack.call("files.delete", ["file": fileId])
                 failures = 0
                 setupSession()
                 status = "מקשיב"
             } catch {
                 failures += 1
+                let ns = error as NSError
                 status = "שגיאה: " + error.localizedDescription
+                if Date().timeIntervalSince(lastLog) > 20 {
+                    lastLog = Date()
+                    let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
+                    let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription
+                    _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": msg])
+                }
                 if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
                 if !(await slack.valid()) {
                     let le = slack.lastError

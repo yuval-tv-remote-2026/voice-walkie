@@ -227,7 +227,18 @@ final class Listener: @unchecked Sendable {
     private var speechT = 0.0
     private var done: URL?
 
+    init() {
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self = self, self.wanted else { return }
+            try? AVAudioSession.sharedInstance().setActive(true)
+            try? self.start()
+        }
+    }
+
+    var wanted = false
+
     func start() throws {
+        wanted = true
         let input = engine.inputNode
         if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
         if engine.isRunning { engine.stop() }
@@ -253,6 +264,7 @@ final class Listener: @unchecked Sendable {
     }
 
     func shutdown() {
+        wanted = false
         lock.lock(); resetLocked(deleteFile: true); enabled = false; lock.unlock()
         if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         engine.stop()
@@ -459,7 +471,10 @@ final class Core: ObservableObject {
 
     private func setupSession() {
         let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+        if s.category != .playAndRecord || s.categoryOptions != opts {
+            try? s.setCategory(.playAndRecord, mode: .default, options: opts)
+        }
         try? s.setActive(true)
         ensureKeepAlive()
     }
@@ -575,7 +590,6 @@ final class Core: ObservableObject {
             setupSession()
             do { try listener.start() } catch {
                 try? await Task.sleep(nanoseconds: 700_000_000)
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 setupSession()
                 try await Task.sleep(nanoseconds: 300_000_000)
                 try listener.start()
@@ -586,7 +600,7 @@ final class Core: ObservableObject {
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
             if let u = listener.takeSegment() { return u }
-            if !listener.engine.isRunning || Date().timeIntervalSince(listener.lastBufferTime) > 3 {
+            if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
                 listener.enable()

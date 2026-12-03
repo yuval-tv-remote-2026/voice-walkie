@@ -435,7 +435,7 @@ struct SlackLoginView: UIViewRepresentable {
         cfg.websiteDataStore = WKWebsiteDataStore.default()
         cfg.defaultWebpagePreferences.preferredContentMode = .desktop
         let w = WKWebView(frame: .zero, configuration: cfg)
-        w.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        w.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         context.coordinator.web = w
         w.load(URLRequest(url: URL(string: "https://slack.com/signin")!))
         context.coordinator.startPolling()

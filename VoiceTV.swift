@@ -407,7 +407,12 @@ final class Core: ObservableObject {
             let rec = try AVAudioRecorder(url: url, settings: settings)
             rec.isMeteringEnabled = true
             recorder = rec
-            if !rec.record() { throw NSError(domain: "rec", code: 1) }
+            if !rec.record() {
+                setupSession()
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if !rec.record() { throw NSError(domain: "rec", code: 1, userInfo: [NSLocalizedDescriptionKey: "הקלטה לא התחילה"]) }
+            }
+            status = "מקשיב"
             var ticks = 0
             speaking = false
             aboveCount = 0
@@ -416,7 +421,7 @@ final class Core: ObservableObject {
             while running && !Task.isCancelled {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 ticks += 1
-                if !rec.isRecording { throw NSError(domain: "rec", code: 2) }
+                if !rec.isRecording { throw NSError(domain: "rec", code: 2, userInfo: [NSLocalizedDescriptionKey: "ההקלטה נעצרה (הפרעה)"]) }
                 rec.updateMeters()
                 let p = rec.averagePower(forChannel: 0)
                 let threshold = max(floorDb + 12, -42)

@@ -69,11 +69,14 @@ final class Slack {
         return dict
     }
 
+    var lastError: String = ""
+
     func valid() async -> Bool {
-        if token.isEmpty || dcookie.isEmpty || domain.isEmpty { return false }
+        lastError = ""
+        if token.isEmpty || dcookie.isEmpty || domain.isEmpty { lastError = "חסרים נתוני התחברות"; return false }
         do {
             let r = try await call("auth.test", [:])
-            guard (r["ok"] as? Bool) == true else { return false }
+            guard (r["ok"] as? Bool) == true else { lastError = "auth: " + ((r["error"] as? String) ?? "?"); return false }
             if let u = r["user_id"] as? String { selfId = u }
             if channelId.isEmpty {
                 var cursor = ""
@@ -81,6 +84,7 @@ final class Slack {
                     var p: [String: String] = ["types": "private_channel", "limit": "200", "exclude_archived": "true"]
                     if !cursor.isEmpty { p["cursor"] = cursor }
                     let c = try await call("conversations.list", p)
+                    if (c["ok"] as? Bool) != true { lastError = "list: " + ((c["error"] as? String) ?? "?"); return false }
                     if let chans = c["channels"] as? [[String: Any]] {
                         for ch in chans where (ch["name"] as? String) == CHANNEL_NAME && (ch["is_private"] as? Bool) == true {
                             channelId = (ch["id"] as? String) ?? ""
@@ -91,8 +95,10 @@ final class Slack {
                     if cursor.isEmpty { break }
                 }
             }
+            if channelId.isEmpty { lastError = "הערוץ iphone-voice לא נמצא (אין גישה)" }
             return !channelId.isEmpty
         } catch {
+            lastError = "רשת: " + error.localizedDescription
             return false
         }
     }
@@ -244,6 +250,7 @@ final class Core: ObservableObject {
         slack.channelId = ""
         needLogin = false
         showLogin = false
+        status = "התחברות נקלטה, בודק"
         start()
     }
 
@@ -287,7 +294,7 @@ final class Core: ObservableObject {
         if !(await slack.valid()) {
             needLogin = true
             running = false
-            status = "צריך להתחבר לסלאק"
+            status = "שגיאה: " + slack.lastError
             await say("צריך להתחבר לסלאק")
             return
         }

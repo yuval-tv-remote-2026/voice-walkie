@@ -206,6 +206,164 @@ final class DoneDelegate: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDe
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { finish() }
 }
 
+
+// MARK: - Continuous microphone listener
+
+final class Listener: @unchecked Sendable {
+    let engine = AVAudioEngine()
+    private let lock = NSLock()
+    private var tapInstalled = false
+    private var enabled = false
+    private var enabledSince = Date.distantFuture
+    private(set) var lastBufferTime = Date()
+    private var converter: AVAudioConverter?
+    private var outFile: AVAudioFile?
+    private var outURL: URL?
+    private var preroll: [AVAudioPCMBuffer] = []
+    private var floorDb: Float = -55
+    private var speaking = false
+    private var aboveT = 0.0
+    private var silentT = 0.0
+    private var speechT = 0.0
+    private var done: URL?
+
+    func start() throws {
+        let input = engine.inputNode
+        if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
+        let f = input.outputFormat(forBus: 0)
+        guard f.sampleRate > 0, f.channelCount > 0 else {
+            throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא זמין"])
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
+        tapInstalled = true
+        lock.lock(); lastBufferTime = Date(); lock.unlock()
+        engine.prepare()
+        do { try engine.start() } catch {
+            throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא התחיל: " + error.localizedDescription])
+        }
+    }
+
+    func shutdown() {
+        lock.lock(); resetLocked(deleteFile: true); enabled = false; lock.unlock()
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
+        engine.stop()
+    }
+
+    func enable() {
+        lock.lock()
+        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date() }
+        lock.unlock()
+    }
+
+    func disable() {
+        lock.lock(); resetLocked(deleteFile: true); enabled = false; lock.unlock()
+    }
+
+    func takeSegment() -> URL? {
+        lock.lock(); defer { lock.unlock() }
+        let d = done
+        done = nil
+        return d
+    }
+
+    private func resetLocked(deleteFile: Bool) {
+        outFile = nil
+        if deleteFile, let u = outURL { try? FileManager.default.removeItem(at: u) }
+        outURL = nil
+        converter = nil
+        preroll.removeAll()
+        speaking = false
+        aboveT = 0; silentT = 0; speechT = 0
+    }
+
+    private func copy(_ b: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let c = AVAudioPCMBuffer(pcmFormat: b.format, frameCapacity: b.frameLength),
+              let src = b.floatChannelData, let dst = c.floatChannelData else { return nil }
+        c.frameLength = b.frameLength
+        for ch in 0..<Int(b.format.channelCount) {
+            memcpy(dst[ch], src[ch], Int(b.frameLength) * MemoryLayout<Float>.size)
+        }
+        return c
+    }
+
+    private func write(_ buf: AVAudioPCMBuffer) {
+        guard let file = outFile, let conv = converter else { return }
+        let ratio = file.processingFormat.sampleRate / buf.format.sampleRate
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * ratio) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: cap) else { return }
+        var err: NSError?
+        var consumed = false
+        conv.convert(to: out, error: &err) { _, status in
+            if consumed { status.pointee = .noDataNow; return nil }
+            consumed = true
+            status.pointee = .haveData
+            return buf
+        }
+        if err == nil && out.frameLength > 0 { try? file.write(from: out) }
+    }
+
+    private func process(_ buf: AVAudioPCMBuffer) {
+        lock.lock(); defer { lock.unlock() }
+        lastBufferTime = Date()
+        guard enabled, Date().timeIntervalSince(enabledSince) > 0.6,
+              let ch = buf.floatChannelData, buf.frameLength > 0 else { return }
+        let n = Int(buf.frameLength)
+        var sum: Float = 0
+        for i in 0..<n { let v = ch[0][i]; sum += v * v }
+        let rms = (sum / Float(n)).squareRoot()
+        let db = 20 * log10(max(rms, 1e-7))
+        let dt = Double(n) / buf.format.sampleRate
+        let threshold = max(floorDb + 12, -42)
+        if db > threshold {
+            aboveT += dt
+            silentT = 0
+            if aboveT >= 0.3 && !speaking {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 16000,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderBitRateKey: 32000
+                ]
+                if let f = try? AVAudioFile(forWriting: url, settings: settings),
+                   let c = AVAudioConverter(from: buf.format, to: f.processingFormat) {
+                    outFile = f; outURL = url; converter = c
+                    speaking = true
+                    speechT = 0
+                    for p in preroll { write(p) }
+                    preroll.removeAll()
+                }
+            }
+        } else {
+            aboveT = 0
+            if speaking { silentT += dt } else { floorDb = floorDb * 0.97 + db * 0.03 }
+        }
+        if speaking {
+            speechT += dt
+            write(buf)
+            if silentT >= 1.4 || speechT > 60 {
+                let url = outURL
+                let long = speechT >= 0.8
+                outFile = nil
+                converter = nil
+                speaking = false
+                if long, let u = url {
+                    outURL = nil
+                    done = u
+                    enabled = false
+                } else {
+                    if let u = url { try? FileManager.default.removeItem(at: u) }
+                    outURL = nil
+                }
+                aboveT = 0; silentT = 0; speechT = 0
+            }
+        } else {
+            if let c = copy(buf) { preroll.append(c) }
+            if preroll.count > 8 { preroll.removeFirst() }
+        }
+    }
+}
+
 // MARK: - Core loop
 
 @MainActor
@@ -220,7 +378,7 @@ final class Core: ObservableObject {
     private let doneDelegate = DoneDelegate()
     private let synth = AVSpeechSynthesizer()
     private var player: AVAudioPlayer?
-    private var recorder: AVAudioRecorder?
+    private let listener = Listener()
     private var keepAlive: AVAudioPlayer?
 
     // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
@@ -271,7 +429,7 @@ final class Core: ObservableObject {
         running = false
         loopTask?.cancel()
         loopTask = nil
-        recorder?.stop()
+        listener.shutdown()
         player?.stop()
         keepAlive?.stop()
         keepAlive = nil
@@ -402,69 +560,24 @@ final class Core: ObservableObject {
         }
     }
 
-    // Records until the speaker finishes a sentence. Returns the clip file.
+    // Mic stays open continuously (one engine); turns are cut from it by level.
     private func recordTurn() async throws -> URL? {
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 16000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 32000
-        ]
-        var floorDb: Float = -55
-        var speaking = false
-        var aboveCount = 0
-        var silentTicks = 0
-        var speechTicks = 0
-        while running && !Task.isCancelled {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
-            let rec = try AVAudioRecorder(url: url, settings: settings)
-            rec.isMeteringEnabled = true
-            recorder = rec
-            if !rec.record() {
-                setupSession()
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                if !rec.record() { throw NSError(domain: "rec", code: 1, userInfo: [NSLocalizedDescriptionKey: "הקלטה לא התחילה"]) }
-            }
-            status = "מקשיב"
-            var ticks = 0
-            speaking = false
-            aboveCount = 0
-            silentTicks = 0
-            speechTicks = 0
-            while running && !Task.isCancelled {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                ticks += 1
-                if !rec.isRecording { throw NSError(domain: "rec", code: 2, userInfo: [NSLocalizedDescriptionKey: "ההקלטה נעצרה (הפרעה)"]) }
-                rec.updateMeters()
-                let p = rec.averagePower(forChannel: 0)
-                let threshold = max(floorDb + 12, -42)
-                if p > threshold {
-                    aboveCount += 1
-                    silentTicks = 0
-                    if aboveCount >= 3 { speaking = true }
-                } else {
-                    aboveCount = 0
-                    if speaking { silentTicks += 1 } else { floorDb = floorDb * 0.97 + p * 0.03 }
-                }
-                if speaking { speechTicks += 1 }
-                if speaking && silentTicks >= 14 {
-                    rec.stop()
-                    if speechTicks >= 8 { return url }
-                    try? FileManager.default.removeItem(at: url)
-                    break
-                }
-                if speaking && ticks > 600 {
-                    rec.stop()
-                    return url
-                }
-                if !speaking && aboveCount == 0 && ticks > 60 {
-                    rec.stop()
-                    try? FileManager.default.removeItem(at: url)
-                    break
-                }
-            }
-            rec.stop()
+        if !listener.engine.isRunning {
+            setupSession()
+            try listener.start()
         }
+        listener.enable()
+        status = "מקשיב"
+        while running && !Task.isCancelled {
+            try await Task.sleep(nanoseconds: 150_000_000)
+            if let u = listener.takeSegment() { return u }
+            if !listener.engine.isRunning || Date().timeIntervalSince(listener.lastBufferTime) > 3 {
+                setupSession()
+                try listener.start()
+                listener.enable()
+            }
+        }
+        listener.disable()
         return nil
     }
 

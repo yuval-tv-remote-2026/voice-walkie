@@ -230,16 +230,25 @@ final class Listener: @unchecked Sendable {
     func start() throws {
         let input = engine.inputNode
         if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
+        if engine.isRunning { engine.stop() }
         let f = input.outputFormat(forBus: 0)
         guard f.sampleRate > 0, f.channelCount > 0 else {
             throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא זמין"])
         }
+        // A complete graph (input -> muted mixer -> output) avoids engine start failures.
+        let mixer = engine.mainMixerNode
+        mixer.outputVolume = 0
+        engine.disconnectNodeOutput(input)
+        engine.connect(input, to: mixer, format: f)
         input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
         tapInstalled = true
         lock.lock(); lastBufferTime = Date(); lock.unlock()
         engine.prepare()
         do { try engine.start() } catch {
-            throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא התחיל: " + error.localizedDescription])
+            let ns = error as NSError
+            engine.stop()
+            engine.reset()
+            throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא התחיל: " + String(ns.code)])
         }
     }
 
@@ -564,7 +573,13 @@ final class Core: ObservableObject {
     private func recordTurn() async throws -> URL? {
         if !listener.engine.isRunning {
             setupSession()
-            try listener.start()
+            do { try listener.start() } catch {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                setupSession()
+                try await Task.sleep(nanoseconds: 300_000_000)
+                try listener.start()
+            }
         }
         listener.enable()
         status = "מקשיב"

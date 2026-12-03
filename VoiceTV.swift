@@ -78,11 +78,11 @@ final class Slack {
             if channelId.isEmpty {
                 var cursor = ""
                 for _ in 0..<10 {
-                    var p: [String: String] = ["types": "public_channel,private_channel", "limit": "200", "exclude_archived": "true"]
+                    var p: [String: String] = ["types": "private_channel", "limit": "200", "exclude_archived": "true"]
                     if !cursor.isEmpty { p["cursor"] = cursor }
                     let c = try await call("conversations.list", p)
                     if let chans = c["channels"] as? [[String: Any]] {
-                        for ch in chans where (ch["name"] as? String) == CHANNEL_NAME {
+                        for ch in chans where (ch["name"] as? String) == CHANNEL_NAME && (ch["is_private"] as? Bool) == true {
                             channelId = (ch["id"] as? String) ?? ""
                         }
                     }
@@ -143,8 +143,13 @@ final class Slack {
         for m in msgs.reversed() {
             let user = (m["user"] as? String) ?? ""
             let isBot = m["bot_id"] != nil
-            if user == selfId && !isBot { continue }
-            if user.isEmpty && !isBot { continue }
+            // Only app/bot senders are accepted, never human users.
+            if !isBot {
+                if user.isEmpty || user == selfId { continue }
+                let info = try? await call("users.info", ["user": user])
+                let u = info?["user"] as? [String: Any]
+                if (u?["is_bot"] as? Bool) != true { continue }
+            }
             guard let ts = m["ts"] as? String, !seen.contains(ts) else { continue }
             let text = (m["text"] as? String) ?? ""
             var fileURL: String? = nil
